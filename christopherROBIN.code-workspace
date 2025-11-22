@@ -1,0 +1,20 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"name": "Documents: dailyContent",
+			"path": "../Working Daily Prompts/dailyContent"
+		}
+	],
+	"settings": {
+		"workbench.editor.autoLockGroups": {
+			"imagePreview.previewEditor": true,
+			"mainThreadWebview-markdown.preview": true
+		},
+		"workbench.editor.closeOnFileDelete": true,
+		"workbench.editor.wrapTabs": true,
+		"powershell.cwd": "Documents: dailyContent"
+	}
+}

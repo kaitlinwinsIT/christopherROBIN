@@ -1,0 +1,8 @@
+{
+    "workbench.editor.autoLockGroups": {
+        "imagePreview.previewEditor": true,
+        "mainThreadWebview-markdown.preview": true
+    },
+    "workbench.editor.closeOnFileDelete": true,
+    "workbench.editor.wrapTabs": true
+}

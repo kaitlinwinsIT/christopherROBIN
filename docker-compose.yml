@@ -1,0 +1,12 @@
+version: '3.7'
+services:
+  cowrie:
+    image: cowrie/cowrie:latest
+    container_name: cowrie
+    restart: unless-stopped
+    ports:
+      - "2222:2222"   # Host port 2222 -> cowrie SSH (safe default)
+    volumes:
+      - ./data/log:/cowrie/log
+    environment:
+      - TZ=America/Vancouver

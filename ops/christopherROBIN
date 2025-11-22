@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# christopherROBIN - one-shot deployer for Cowrie honeypot + monitor + interactive agent + tmux cockpit
+# Run on Ubuntu/WSL: sudo ./christopherROBIN
+# Safety: Auto-blocking is OFF by default. Use block commands manually or change thresholds below.
+
+set -euo pipefail
+
+# ---------- CONFIG (env-overridable defaults) ----------
+HOMEDIR="${HOME}"
+HONEYDIR="${HOMEDIR}/honeypot/cowrie"
+LOGDIR="${HONEYDIR}/data/log"
+COMPOSE_FILE="${HONEYDIR}/docker-compose.yml"
+MONITOR="${HOMEDIR}/honeypot/monitor_cowrie.sh"
+AGENT="${HOMEDIR}/honeypot/agent.py"
+TMUX_SESSION="christopherROBIN"
+COWRIE_HOST_PORT="${COWRIE_HOST_PORT:-2222}"
+FLAG_THRESHOLD="${FLAG_THRESHOLD:-5}"
+BLOCK_THRESHOLD="${BLOCK_THRESHOLD:-9999}"
+DELAY="${DELAY:-0.5}"
+TZ="${TZ:-America/Vancouver}"
+export COWRIE_HOST_PORT FLAG_THRESHOLD BLOCK_THRESHOLD DELAY TZ
+# -------------------------------------------------------
+
+need_sudo() { [ "${EUID:-$(id -u)}" -ne 0 ]; }
+if need_sudo; then
+  echo "[*] Elevating to sudo..."
+  exec sudo -E bash "$0" "$@"
+fi
+
+echo "[*] Running as root. Installing/checking dependencies (apt + checks)..."
+
+# minimal packages
+apt-get update -y
+apt-get install -y tmux tcpdump jq python3 python3-venv python3-pip htop curl || true
+
+# Check docker presence, try to install docker.io if missing (best-effort)
+if ! command -v docker >/dev/null 2>&1; then
+  echo "[!] docker not found. Attempting to install docker.io (may not work inside WSL)."
+  apt-get install -y docker.io || true
+  if command -v docker >/dev/null 2>&1; then
+    systemctl enable --now docker 2>/dev/null || true
+    echo "[*] Docker installed/available."
+  else
+    echo "[!] Docker still not available. If you're on WSL2, enable Docker Desktop WSL integration or install docker manually. The installer will still write configs; you'll need Docker to run Cowrie."
+  fi
+fi
+
+# Create directories
+mkdir -p "${LOGDIR}"
+chown -R "$(logname):$(logname)" "${HOMEDIR}/honeypot" || true
+
+# 1) Write docker-compose.yml for Cowrie (in user's home)
+cat > "${COMPOSE_FILE}" <<EOF
+version: '3.7'
+services:
+  cowrie:
+    image: cowrie/cowrie:latest
+    container_name: cowrie
+    restart: unless-stopped
+    ports:
+      - "${COWRIE_HOST_PORT}:2222"
+    volumes:
+      - ./data/log:/cowrie/log
+    environment:
+      - TZ=${TZ}
+EOF
+
+chown "$(logname):$(logname)" "${COMPOSE_FILE}" || true
+
+# 2) Monitor script (monitor_cowrie.sh)
+cat > "${MONITOR}" <<'EOF'
+#!/usr/bin/env bash
+# monitor_cowrie.sh - tail Cowrie JSON logs, flag suspicious IPs, optional auto-block
+set -euo pipefail
+
+LOGDIR="$HOME/honeypot/cowrie/data/log"
+LOGFILE="$LOGDIR/cowrie.json"   # adjust if cowrie writes different filename
+THRESHOLD="${FLAG_THRESHOLD:-5}"
+BLOCK_THRESHOLD="${BLOCK_THRESHOLD:-9999}"
+DELAY="${DELAY:-0.5}"
+
+command -v jq >/dev/null 2>&1 || { echo "Install jq: sudo apt install -y jq"; exit 1; }
+
+declare -A counts
+declare -A last_seen
+
+echo "[*] Starting monitor: $LOGFILE"
+while [ ! -f "$LOGFILE" ]; do echo "Waiting for $LOGFILE..."; sleep 1; done
+
+tail -n0 -F "$LOGFILE" | while read -r line; do
+  evt=$(echo "$line" | jq -r '.event // empty' 2>/dev/null || true)
+  src=$(echo "$line" | jq -r '.src_ip // .src // .peer // empty' 2>/dev/null || true)
+  if [[ -z "$src" || "$src" == "null" ]]; then continue; fi
+
+  suspicious=false
+  case "$evt" in
+    "cowrie.login.failed"|"cowrie.login.success"|"cowrie.session.connect"|"cowrie.session.closed")
+      suspicious=true ;;
+    "cowrie.session.file_download"|"cowrie.command.input"|"cowrie.client.file_upload")
+      suspicious=true ;;
+    *)
+      if echo "$line" | egrep -i "wget|curl|powershell|meterpreter|nc.exe|reverse|download|curl" >/dev/null 2>&1; then
+        suspicious=true
+      fi
+      ;;
+  esac
+
+  if [ "$suspicious" = true ]; then
+    counts[$src]=$(( ${counts[$src]:-0} + 1 ))
+    last_seen[$src]=$(date -Iseconds)
+    cnt=${counts[$src]}
+    echo "[$(date +'%T')] FLAG: $src  event=$evt  count=$cnt"
+
+    # quick enrichment
+    if command -v geoiplookup >/dev/null 2>&1; then
+      echo -n "    Geo: "; geoiplookup "$src" || true
+    fi
+    if command -v whois >/dev/null 2>&1; then
+      whois "$src" 2>/dev/null | egrep -m1 "OrgName|org-name|NetName|inetnum|Country" || true
+    fi
+
+    # auto-block if threshold reached (disabled by default with BLOCK_THRESHOLD large)
+    if [ "$cnt" -ge "$BLOCK_THRESHOLD" ]; then
+      echo "    !!! Auto-blocking $src (threshold $BLOCK_THRESHOLD) via ufw"
+      sudo ufw insert 1 deny from "$src" to any comment 'honeypot-block'
+      counts[$src]=0
+    fi
+  fi
+  sleep "$DELAY"
+done
+EOF
+
+chmod +x "${MONITOR}"
+chown "$(logname):$(logname)" "${MONITOR}" || true
+
+# 3) Agent script (interactive analyst)
+cat > "${AGENT}" <<'PYEOF'
+#!/usr/bin/env python3
+"""
+agent.py - interactive analyst for Cowrie honeypot logs
+Commands:
+  help                     Show help
+  show last N              Show last N events
+  show ip X.X.X.X          Show events for IP
+  stats                    Show top IPs
+  block X.X.X.X            Add ufw deny rule for IP (requires sudo)
+  unblock X.X.X.X          Remove ufw deny rule for IP (requires sudo)
+  exit                     Quit
+"""
+import json, time, subprocess, threading, collections, os, shlex
+
+LOGFILE = os.path.expanduser("~/honeypot/cowrie/data/log/cowrie.json")
+EVENTS_MAX = 2000
+
+events = collections.deque(maxlen=EVENTS_MAX)
+lock = threading.Lock()
+
+def tail_log():
+    while not os.path.exists(LOGFILE):
+        print("Waiting for cowrie log...")
+        time.sleep(1)
+    with open(LOGFILE, "r") as f:
+        f.seek(0,2)
+        while True:
+            line = f.readline()
+            if not line:
+                time.sleep(0.3)
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            with lock:
+                events.append(obj)
+            summarize(obj)
+
+def summarize(obj):
+    ip = obj.get("src_ip") or obj.get("src") or obj.get("peer") or "?"
+    evt = obj.get("event") or obj.get("message") or "unknown"
+    if "login" in evt and "failed" in evt:
+        print(f"[RED] {ip} FAILED LOGIN user={obj.get('username')} pass={obj.get('password')}")
+    elif evt == "cowrie.command.input":
+        print(f"[CMD] {ip} -> {obj.get('input')}")
+    elif evt == "cowrie.session.file_download":
+        print(f"[DL] {ip} downloaded {obj.get('url') or obj.get('outfile')}")
+    else:
+        print(f"[{evt}] {ip}")
+
+def run_shell():
+    print("Agent ready. Type 'help' for commands.")
+    while True:
+        try:
+            cmd = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("Exiting.")
+            break
+        if not cmd:
+            continue
+        parts = shlex.split(cmd)
+        if parts[0] == "help":
+            print(__doc__)
+        elif parts[0] == "show":
+            if len(parts) >= 3 and parts[1] == "last":
+                n = int(parts[2])
+                with lock:
+                    for e in list(events)[-n:]:
+                        print(json.dumps(e, indent=1)[:1500])
+            elif len(parts) >= 3 and parts[1] == "ip":
+                ip = parts[2]
+                with lock:
+                    for e in events:
+                        if str(e.get("src_ip") or e.get("src") or "") == ip:
+                            print(json.dumps(e, indent=1)[:1500])
+            else:
+                print("Usage: show last N   or  show ip X.X.X.X")
+        elif parts[0] == "stats":
+            with lock:
+                c = collections.Counter([ e.get("src_ip") or e.get("src") or "?" for e in events ])
+            for ip, cnt in c.most_common(20):
+                print(f"{ip}  {cnt}")
+        elif parts[0] == "block" and len(parts) == 2:
+            ip = parts[1]
+            print(f"Blocking {ip} via ufw (requires sudo)...")
+            subprocess.call(["sudo","ufw","insert","1","deny","from",ip,"to","any","comment","honeypot-agent"])
+        elif parts[0] == "unblock" and len(parts) == 2:
+            ip = parts[1]
+            subprocess.call(["sudo","ufw","delete","deny","from",ip,"to","any"])
+        elif parts[0] == "exit":
+            break
+        else:
+            print("Unknown command. Type help.")
+    print("Agent shutting down.")
+
+if __name__ == "__main__":
+    t = threading.Thread(target=tail_log, daemon=True)
+    t.start()
+    run_shell()
+PYEOF
+
+chmod +x "${AGENT}"
+chown "$(logname):$(logname)" "${AGENT}" || true
+
+# 4) docker-compose up (only if docker available)
+if command -v docker >/dev/null 2>&1; then
+  echo "[*] Starting cowrie with Docker (compose plugin preferred)..."
+  cd "${HONEYDIR}"
+  if docker compose version >/dev/null 2>&1; then
+    docker compose up -d || true
+  elif command -v docker-compose >/dev/null 2>&1; then
+    docker-compose up -d || true
+  else
+    echo "[!] Neither 'docker compose' nor 'docker-compose' is available. Skipping container start."
+  fi
+else
+  echo "[!] Docker not available. Cowrie compose file written to ${COMPOSE_FILE} - start it when Docker is available."
+fi
+
+sleep 2
+
+# 5) Create tmux session and panes
+if ! command -v tmux >/dev/null 2>&1; then
+  echo "[!] tmux not found. Install tmux and re-run to get the cockpit."
+  exit 0
+fi
+
+# Kill old session
+if tmux has-session -t "${TMUX_SESSION}" 2>/dev/null; then
+  tmux kill-session -t "${TMUX_SESSION}"
+fi
+
+# Build session
+tmux new-session -d -s "${TMUX_SESSION}" -n main
+
+# Pane 0: monitor
+tmux send-keys -t "${TMUX_SESSION}:0.0" "cd ${HOMEDIR} && sudo bash ${MONITOR}" C-m
+
+# split right column
+tmux split-window -h -t "${TMUX_SESSION}:0.0"
+# top-right: agent
+tmux send-keys -t "${TMUX_SESSION}:0.1" "cd ${HOMEDIR} && python3 ${AGENT}" C-m
+# split top-right into two (create 3rd pane)
+tmux split-window -v -t "${TMUX_SESSION}:0.1"
+# bottom-right: raw logs
+tmux send-keys -t "${TMUX_SESSION}:0.2" "cd ${LOGDIR} && tail -n 200 -F cowrie.json | jq -C '.'" C-m
+# bottom-right split into system health pane
+tmux split-window -v -t "${TMUX_SESSION}:0.2"
+tmux send-keys -t "${TMUX_SESSION}:0.3" "htop" C-m
+
+# layout tidy
+tmux select-layout -t "${TMUX_SESSION}:0" tiled >/dev/null 2>&1 || true
+
+echo "[*] Tmux session '${TMUX_SESSION}' created. Attaching..."
+tmux attach -t "${TMUX_SESSION}"
+
+# End of script
