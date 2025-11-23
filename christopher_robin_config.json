@@ -1,0 +1,52 @@
+{
+  "log_dir": "C:/hundredACRElibrary",
+  "events_log": "bouncesheet-00-00-0000-events.log",
+  "alerts_log": "bouncesheet-00-00-0000-alerts.log",
+  "max_log_size_bytes": 10485760,
+  "backup_log_files": 5,
+  "heartbeat_interval_seconds": 300,
+  "paths_to_watch": [
+    "C:/Users",
+    "C:/Temp"
+  ],
+  "user_executable_extensions": [
+    ".exe",
+    ".dll",
+    ".bat",
+    ".cmd",
+    ".ps1"
+  ],
+  "suspicious_child_processes": [
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "rundll32.exe",
+    "regsvr32.exe"
+  ],
+  "suspicious_parent_processes": [
+    "WINWORD.EXE",
+    "EXCEL.EXE",
+    "POWERPNT.EXE",
+    "OUTLOOK.EXE",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe"
+  ],
+  "auth_bruteforce_window_seconds": 120,
+  "auth_bruteforce_threshold": 5,
+  "threat_intel": {
+    "enabled": false,
+    "refresh_hours": 12,
+    "sources": [
+      {
+        "name": "example_feed",
+        "url": "https://example.com/malware.json",
+        "format": "json",
+        "hash_field": "sha256"
+      }
+    ],
+    "local_cache_file": "C:/hundredACRElibrary/threat_intel_cache.json"
+  }
+}
