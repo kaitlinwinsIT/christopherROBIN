@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from logging import Formatter, getLogger
 from logging.handlers import RotatingFileHandler
 from typing import Any, Callable, Deque, Dict, List, Optional
@@ -22,7 +22,7 @@ from watchdog.observers import Observer
 
 # Utility helpers
 def utc_now_iso() -> str:
-    return datetime.utcnow().isoformat() + "Z"
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def make_event(event_type: str, actor: str, details: Dict[str, Any]) -> Dict[str, Any]:
