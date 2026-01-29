@@ -23,6 +23,7 @@ Config Flags (PowerShell params -> env inside WSL)
 - `-FlagThreshold` -> `FLAG_THRESHOLD` (default 5)
 - `-BlockThreshold` -> `BLOCK_THRESHOLD` (default 9999 to keep blocking off)
 - `-Delay` -> `DELAY` (default 0.5s between checks)
+- `-Env @{ CLIENT_INFO_PERMISSION='GRANTED' }` -> permission status banner for client info monitor (default NOT_GRANTED)
 - `-Env @{ KEY='value' }` -> extra env vars
 - Example: `./Start-ChristopherRobin.ps1 -Port 2223 -TZ UTC -FlagThreshold 3`
 

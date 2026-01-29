@@ -12,13 +12,15 @@ LOGDIR="${HONEYDIR}/data/log"
 COMPOSE_FILE="${HONEYDIR}/docker-compose.yml"
 MONITOR="${HOMEDIR}/honeypot/monitor_cowrie.sh"
 AGENT="${HOMEDIR}/honeypot/agent.py"
+CLIENT_INFO_MONITOR="${HOMEDIR}/honeypot/client_info_monitor.py"
 TMUX_SESSION="christopherROBIN"
 COWRIE_HOST_PORT="${COWRIE_HOST_PORT:-2222}"
 FLAG_THRESHOLD="${FLAG_THRESHOLD:-5}"
 BLOCK_THRESHOLD="${BLOCK_THRESHOLD:-9999}"
 DELAY="${DELAY:-0.5}"
 TZ="${TZ:-America/Vancouver}"
-export COWRIE_HOST_PORT FLAG_THRESHOLD BLOCK_THRESHOLD DELAY TZ
+CLIENT_INFO_PERMISSION="${CLIENT_INFO_PERMISSION:-NOT_GRANTED}"
+export COWRIE_HOST_PORT FLAG_THRESHOLD BLOCK_THRESHOLD DELAY TZ CLIENT_INFO_PERMISSION
 # -------------------------------------------------------
 
 need_sudo() { [ "${EUID:-$(id -u)}" -ne 0 ]; }
@@ -240,6 +242,108 @@ PYEOF
 chmod +x "${AGENT}"
 chown "$(logname):$(logname)" "${AGENT}" || true
 
+# 3b) Client info visual monitor (curses dashboard)
+cat > "${CLIENT_INFO_MONITOR}" <<'PYEOF'
+#!/usr/bin/env python3
+"""
+client_info_monitor.py - visual dashboard for client info with permission banner
+"""
+import collections
+import curses
+import json
+import os
+import time
+
+LOGFILE = os.path.expanduser("~/honeypot/cowrie/data/log/cowrie.json")
+PERMISSION = os.environ.get("CLIENT_INFO_PERMISSION", "NOT_GRANTED")
+REFRESH = 1.0
+
+def parse_event(line):
+    try:
+        return json.loads(line)
+    except Exception:
+        return None
+
+def update_stats(stats, obj):
+    ip = obj.get("src_ip") or obj.get("src") or obj.get("peer") or "unknown"
+    evt = obj.get("event") or "unknown"
+    entry = stats[ip]
+    entry["total"] += 1
+    entry["last_event"] = evt
+    entry["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    if "login" in evt:
+        entry["logins"] += 1
+    if evt == "cowrie.command.input":
+        entry["commands"] += 1
+    if "file" in evt or "download" in evt:
+        entry["files"] += 1
+
+def load_tail(stats, max_lines=5000):
+    if not os.path.exists(LOGFILE):
+        return
+    with open(LOGFILE, "r") as handle:
+        for line in handle.readlines()[-max_lines:]:
+            obj = parse_event(line)
+            if obj:
+                update_stats(stats, obj)
+
+def render(stdscr, stats):
+    stdscr.clear()
+    height, width = stdscr.getmaxyx()
+    title = "Client Info Monitor (Cowrie)"
+    banner = f"Permission status: {PERMISSION} | Collect only data you are permitted to gather."
+    stdscr.addstr(0, 0, title[: width - 1])
+    stdscr.addstr(1, 0, banner[: width - 1])
+    headers = "IP Address            Total  Logins  Commands  Files  Last Seen            Last Event"
+    stdscr.addstr(3, 0, headers[: width - 1])
+    stdscr.hline(4, 0, "-", width - 1)
+    row = 5
+    for ip, entry in sorted(stats.items(), key=lambda i: i[1]["total"], reverse=True)[: max(0, height - 6)]:
+        line = (
+            f"{ip:20}  {entry['total']:5}  {entry['logins']:6}  "
+            f"{entry['commands']:8}  {entry['files']:5}  {entry['last_seen']:<19}  "
+            f"{entry['last_event']}"
+        )
+        stdscr.addstr(row, 0, line[: width - 1])
+        row += 1
+        if row >= height - 1:
+            break
+    stdscr.refresh()
+
+def main(stdscr):
+    curses.curs_set(0)
+    stats = collections.defaultdict(lambda: {
+        "total": 0,
+        "logins": 0,
+        "commands": 0,
+        "files": 0,
+        "last_seen": "-",
+        "last_event": "-",
+    })
+    load_tail(stats)
+    last_size = 0
+    while True:
+        if os.path.exists(LOGFILE):
+            size = os.path.getsize(LOGFILE)
+            if size != last_size:
+                last_size = size
+                with open(LOGFILE, "r") as handle:
+                    handle.seek(0, os.SEEK_END)
+                    handle.seek(max(handle.tell() - 8192, 0), os.SEEK_SET)
+                    for line in handle.readlines():
+                        obj = parse_event(line)
+                        if obj:
+                            update_stats(stats, obj)
+        render(stdscr, stats)
+        time.sleep(REFRESH)
+
+if __name__ == "__main__":
+    curses.wrapper(main)
+PYEOF
+
+chmod +x "${CLIENT_INFO_MONITOR}"
+chown "$(logname):$(logname)" "${CLIENT_INFO_MONITOR}" || true
+
 # 4) docker-compose up (only if docker available)
 if command -v docker >/dev/null 2>&1; then
   echo "[*] Starting cowrie with Docker (compose plugin preferred)..."
@@ -282,9 +386,13 @@ tmux send-keys -t "${TMUX_SESSION}:0.1" "cd ${HOMEDIR} && python3 ${AGENT}" C-m
 tmux split-window -v -t "${TMUX_SESSION}:0.1"
 # bottom-right: raw logs
 tmux send-keys -t "${TMUX_SESSION}:0.2" "cd ${LOGDIR} && tail -n 200 -F cowrie.json | jq -C '.'" C-m
-# bottom-right split into system health pane
+# bottom-right split into client info monitor
 tmux split-window -v -t "${TMUX_SESSION}:0.2"
-tmux send-keys -t "${TMUX_SESSION}:0.3" "htop" C-m
+# middle-right: client info monitor
+tmux send-keys -t "${TMUX_SESSION}:0.3" "cd ${HOMEDIR} && python3 ${CLIENT_INFO_MONITOR}" C-m
+# bottom-right split into system health pane
+tmux split-window -v -t "${TMUX_SESSION}:0.3"
+tmux send-keys -t "${TMUX_SESSION}:0.4" "htop" C-m
 
 # layout tidy
 tmux select-layout -t "${TMUX_SESSION}:0" tiled >/dev/null 2>&1 || true
